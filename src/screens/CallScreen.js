@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -6,28 +6,36 @@ import {
   TouchableOpacity,
   Alert,
   Platform,
+  StatusBar,
+  Animated,
+  Dimensions,
 } from 'react-native';
 import { useNavigation, useRoute } from '@react-navigation/native';
-import { RtcSurfaceView, VideoSourceType } from 'react-native-agora';
-import { useAgora } from '../hooks';
+import { RtcSurfaceView, VideoSourceType, RenderModeType } from 'react-native-agora';
+import useAgora from '../hooks/useAgora';
+import useSocket from '../hooks/useSocket';
 import { callAPI } from '../api';
-import { socketService } from '../services';
 import { useAuth } from '../store';
 import { COLORS, SIZES, SPACING, RADIUS } from '../constants';
+import { MaterialIcons, Ionicons, Feather } from '@expo/vector-icons';
+
+const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
 const CallScreen = () => {
   const navigation = useNavigation();
   const route = useRoute();
   const { user } = useAuth();
+  const { callData, agoraConfig } = route.params;
+  const { call, isCaller } = callData;
+  const { appId, channelName, token } = agoraConfig;
 
-  const {
-    callId,
-    channelName: routeChannelName,
-    token: routeToken,
-    recipientId,
-    recipientName,
-    isInitiator,
-  } = route.params || {};
+  const { socket } = useSocket(user?._id);
+
+  const [callDuration, setCallDuration] = useState(0);
+  const [showControls, setShowControls] = useState(true);
+  const [isSpeakerOn, setIsSpeakerOn] = useState(true);
+  const timerRef = useRef(null);
+  const fadeAnim = useRef(new Animated.Value(1)).current;
 
   const {
     engine,
@@ -42,147 +50,117 @@ const CallScreen = () => {
     toggleAudio,
     toggleVideo,
     switchCamera,
-  } = useAgora();
+  } = useAgora(appId);
 
-  const [callStatus, setCallStatus] = useState(isInitiator ? 'calling' : 'connecting');
-  const [callDuration, setCallDuration] = useState(0);
-  const [channelName, setChannelName] = useState(routeChannelName);
-  const [token, setToken] = useState(routeToken);
+  const otherUser = isCaller ? call.receiver : call.caller;
+  const otherUserName = otherUser?.displayName || 'User';
 
-  // Timer for call duration
+  // Join channel when initialized
   useEffect(() => {
-    let interval;
-    if (callStatus === 'connected') {
-      interval = setInterval(() => {
+    if (!isInitialized || !engine) return;
+
+    const joinCall = async () => {
+      try {
+        await joinChannel(token, channelName, user?._id || 0);
+      } catch (error) {
+        console.error('Failed to join channel:', error);
+        Alert.alert('Error', 'Failed to join call', [
+          { text: 'OK', onPress: () => navigation.goBack() },
+        ]);
+      }
+    };
+
+    joinCall();
+  }, [isInitialized, engine]);
+
+  // Start call timer when joined
+  useEffect(() => {
+    if (isJoined) {
+      timerRef.current = setInterval(() => {
         setCallDuration((prev) => prev + 1);
       }, 1000);
     }
-    return () => clearInterval(interval);
-  }, [callStatus]);
 
-  // Setup socket listeners for call events
+    return () => {
+      if (timerRef.current) {
+        clearInterval(timerRef.current);
+      }
+    };
+  }, [isJoined]);
+
+  // Auto-hide controls
   useEffect(() => {
-    if (isInitiator) {
-      // Listen for call accepted by recipient
-      socketService.onCallAccepted((data) => {
-        console.log('Call accepted:', data);
-        setCallStatus('connected');
-      });
-
-      // Listen for call rejected
-      socketService.onCallRejected((data) => {
-        console.log('Call rejected:', data);
-        Alert.alert('Call Rejected', `${recipientName} declined your call`);
-        handleEndCall();
-      });
-    } else {
-      // For receiver, we're already connected
-      setCallStatus('connected');
+    let hideTimer;
+    if (showControls) {
+      hideTimer = setTimeout(() => {
+        Animated.timing(fadeAnim, {
+          toValue: 0,
+          duration: 300,
+          useNativeDriver: true,
+        }).start(() => setShowControls(false));
+      }, 5000);
     }
 
-    // Listen for call ended by other party
-    socketService.onCallEnded((data) => {
-      console.log('Call ended by other party:', data);
-      Alert.alert('Call Ended', `${recipientName} ended the call`);
-      handleEndCall();
+    return () => clearTimeout(hideTimer);
+  }, [showControls]);
+
+  // Socket events
+  useEffect(() => {
+    if (!socket) return;
+
+    socket.on('call:ended', ({ callId }) => {
+      if (callId === call._id) {
+        handleEndCall(true);
+      }
     });
 
     return () => {
-      socketService.off('call:accepted');
-      socketService.off('call:rejected');
-      socketService.off('call:ended');
+      socket.off('call:ended');
     };
-  }, []);
+  }, [socket, call._id]);
 
-  // Initialize call
-  useEffect(() => {
-    const initCall = async () => {
-      try {
-        if (isInitiator) {
-          // Get token from backend for a new channel
-          const response = await callAPI.getToken(`call_${user._id}_${recipientId}`);
-          setChannelName(response.channelName);
-          setToken(response.token);
-
-          // Join the channel
-          await joinChannel(response.token, response.channelName, parseInt(user._id) || 0);
-
-          // Emit call initiated event
-          socketService.emitCallInitiated({
-            recipientId,
-            callerId: user._id,
-            callerName: user.name,
-            channelName: response.channelName,
-            token: response.token,
-          });
-        } else {
-          // Receiver joins with provided token/channel
-          if (token && channelName) {
-            await joinChannel(token, channelName, parseInt(user._id) || 0);
-          }
-        }
-      } catch (e) {
-        console.error('Failed to initialize call:', e);
-        Alert.alert('Error', 'Failed to start call. Please try again.');
-        navigation.goBack();
-      }
-    };
-
-    if (isInitialized) {
-      initCall();
+  const toggleControls = () => {
+    if (!showControls) {
+      fadeAnim.setValue(1);
+      setShowControls(true);
     }
-  }, [isInitialized, isInitiator]);
+  };
 
-  // Handle remote user joined
-  useEffect(() => {
-    if (remoteUid > 0 && callStatus === 'calling') {
-      setCallStatus('connected');
-    }
-  }, [remoteUid, callStatus]);
-
-  // Handle end call
-  const handleEndCall = useCallback(async () => {
-    try {
-      // Leave the channel
-      await leaveChannel();
-
-      // Notify other party
-      socketService.emitCallEnded({
-        recipientId,
-        callerId: user._id,
-      });
-
-      // If there's a callId, update it on the backend
-      if (callId) {
-        await callAPI.endCall(callId);
-      }
-
-      // Go back
-      navigation.goBack();
-    } catch (e) {
-      console.error('Error ending call:', e);
-      navigation.goBack();
-    }
-  }, [leaveChannel, recipientId, user, callId, navigation]);
-
-  // Format duration
   const formatDuration = (seconds) => {
     const mins = Math.floor(seconds / 60);
     const secs = seconds % 60;
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   };
 
-  // Render local video
-  const renderLocalVideo = () => {
-    if (!engine || Platform.OS !== 'android') {
-      return (
-        <View style={styles.localVideoPlaceholder}>
-          <Text style={styles.videoPlaceholderText}>
-            {isVideoDisabled ? 'Camera Off' : 'You'}
-          </Text>
-        </View>
-      );
+  const handleEndCall = async (remoteEnded = false) => {
+    try {
+      if (!remoteEnded) {
+        await callAPI.end(call._id);
+        socket?.emit('call:ended', {
+          receiverId: isCaller ? call.receiver._id : call.caller._id,
+          callId: call._id,
+        });
+      }
+      await leaveChannel();
+    } catch (error) {
+      console.error('Error ending call:', error);
+    } finally {
+      navigation.goBack();
     }
+  };
+
+  const handleToggleSpeaker = async () => {
+    if (!engine) return;
+    try {
+      await engine.setEnableSpeakerphone(!isSpeakerOn);
+      setIsSpeakerOn(!isSpeakerOn);
+    } catch (error) {
+      console.error('Failed to toggle speaker:', error);
+    }
+  };
+
+  const renderLocalVideo = () => {
+    if (!engine) return null;
 
     return (
       <RtcSurfaceView
@@ -190,31 +168,15 @@ const CallScreen = () => {
         canvas={{
           uid: 0,
           sourceType: VideoSourceType.VideoSourceCamera,
+          renderMode: RenderModeType.RenderModeFit,
+          mirrorMode: 1, // Mirror local video
         }}
       />
     );
   };
 
-  // Render remote video
   const renderRemoteVideo = () => {
-    if (!engine || remoteUid === 0) {
-      return (
-        <View style={styles.remoteVideoPlaceholder}>
-          <Text style={styles.callerInitial}>
-            {recipientName?.charAt(0)?.toUpperCase() || '?'}
-          </Text>
-          <Text style={styles.callerNameOverlay}>{recipientName}</Text>
-        </View>
-      );
-    }
-
-    if (Platform.OS !== 'android') {
-      return (
-        <View style={styles.remoteVideoPlaceholder}>
-          <Text style={styles.videoPlaceholderText}>Remote User</Text>
-        </View>
-      );
-    }
+    if (!remoteUid || !engine) return null;
 
     return (
       <RtcSurfaceView
@@ -222,195 +184,247 @@ const CallScreen = () => {
         canvas={{
           uid: remoteUid,
           sourceType: VideoSourceType.VideoSourceRemote,
+          renderMode: RenderModeType.RenderModeFit,
         }}
       />
     );
   };
 
   return (
-    <View style={styles.container}>
-      {/* Remote Video (Full Screen) */}
-      <View style={styles.remoteVideoContainer}>
-        {renderRemoteVideo()}
-      </View>
+    <TouchableOpacity
+      activeOpacity={1}
+      onPress={toggleControls}
+      style={styles.container}
+    >
+      <StatusBar barStyle="light-content" backgroundColor={COLORS.black} />
 
-      {/* Local Video (Picture-in-Picture) */}
-      <View style={styles.localVideoContainer}>
-        {renderLocalVideo()}
-        <TouchableOpacity
-          style={styles.switchCameraButton}
-          onPress={switchCamera}
-        >
-          <Text style={styles.switchCameraIcon}>🔄</Text>
-        </TouchableOpacity>
+      {/* Remote Video (Full Screen) */}
+      <View style={styles.videoContainer}>
+        {remoteUid ? (
+          renderRemoteVideo()
+        ) : (
+          <View style={styles.waitingContainer}>
+            <View style={styles.avatarLarge}>
+              <Text style={styles.avatarTextLarge}>
+                {otherUserName?.charAt(0)?.toUpperCase() || 'U'}
+              </Text>
+            </View>
+            <Text style={styles.waitingText}>Waiting for {otherUserName}...</Text>
+            <Text style={styles.waitingSubtext}>
+              {isJoined ? 'Connected' : 'Connecting...'}
+            </Text>
+          </View>
+        )}
+
+        {/* Local Video (Picture-in-Picture) */}
+        <View style={styles.pipContainer}>
+          {isVideoDisabled ? (
+            <View style={styles.localVideoPlaceholder}>
+              <Feather name="video-off" size={24} color={COLORS.textSecondary} />
+            </View>
+          ) : (
+            renderLocalVideo()
+          )}
+        </View>
       </View>
 
       {/* Call Info Overlay */}
-      <View style={styles.callInfoOverlay}>
-        <Text style={styles.recipientName}>{recipientName}</Text>
-        <Text style={styles.callStatusText}>
-          {callStatus === 'calling'
-            ? 'Calling...'
-            : callStatus === 'connected'
-            ? formatDuration(callDuration)
-            : 'Connecting...'}
-        </Text>
-      </View>
+      <Animated.View style={[styles.overlay, { opacity: fadeAnim }]}>
+        <View style={styles.callInfoContainer}>
+          <Text style={styles.callerName}>{otherUserName}</Text>
+          <View style={styles.callStatusRow}>
+            <View style={[styles.statusDot, { backgroundColor: isJoined ? COLORS.success : COLORS.warning }]} />
+            <Text style={styles.callStatus}>
+              {isJoined ? formatDuration(callDuration) : 'Connecting...'}
+            </Text>
+          </View>
+        </View>
 
-      {/* Controls */}
-      <View style={styles.controlsContainer}>
-        <TouchableOpacity
-          style={[styles.controlButton, isMuted && styles.controlButtonActive]}
-          onPress={toggleAudio}
-        >
-          <Text style={styles.controlIcon}>{isMuted ? '🔇' : '🎤'}</Text>
-          <Text style={styles.controlLabel}>{isMuted ? 'Unmute' : 'Mute'}</Text>
-        </TouchableOpacity>
+        {/* Call Controls */}
+        <View style={styles.controlsContainer}>
+          {/* Mute Button */}
+          <TouchableOpacity
+            style={[styles.controlButton, isMuted && styles.controlButtonActive]}
+            onPress={toggleAudio}
+          >
+            <Ionicons
+              name={isMuted ? 'mic-off' : 'mic'}
+              size={24}
+              color={isMuted ? COLORS.white : COLORS.text}
+            />
+          </TouchableOpacity>
 
-        <TouchableOpacity
-          style={[styles.controlButton, isVideoDisabled && styles.controlButtonActive]}
-          onPress={toggleVideo}
-        >
-          <Text style={styles.controlIcon}>{isVideoDisabled ? '📷' : '📹'}</Text>
-          <Text style={styles.controlLabel}>{isVideoDisabled ? 'Camera On' : 'Camera Off'}</Text>
-        </TouchableOpacity>
+          {/* Speaker Button */}
+          <TouchableOpacity
+            style={[styles.controlButton, isSpeakerOn && styles.controlButtonActive]}
+            onPress={handleToggleSpeaker}
+          >
+            <Ionicons
+              name={isSpeakerOn ? 'volume-high' : 'volume-low'}
+              size={24}
+              color={isSpeakerOn ? COLORS.white : COLORS.text}
+            />
+          </TouchableOpacity>
 
-        <TouchableOpacity
-          style={[styles.controlButton, styles.endCallButton]}
-          onPress={handleEndCall}
-        >
-          <Text style={styles.controlIcon}>📞</Text>
-          <Text style={styles.controlLabel}>End Call</Text>
-        </TouchableOpacity>
-      </View>
-    </View>
+          {/* Video Toggle Button */}
+          <TouchableOpacity
+            style={[styles.controlButton, isVideoDisabled && styles.controlButtonActive]}
+            onPress={toggleVideo}
+          >
+            <Feather
+              name={isVideoDisabled ? 'video-off' : 'video'}
+              size={24}
+              color={isVideoDisabled ? COLORS.white : COLORS.text}
+            />
+          </TouchableOpacity>
+
+          {/* Switch Camera Button */}
+          <TouchableOpacity
+            style={styles.controlButton}
+            onPress={switchCamera}
+          >
+            <Ionicons name="camera-reverse" size={24} color={COLORS.text} />
+          </TouchableOpacity>
+
+          {/* End Call Button */}
+          <TouchableOpacity
+            style={styles.endCallButton}
+            onPress={() => handleEndCall()}
+          >
+            <MaterialIcons name="call-end" size={28} color={COLORS.white} />
+          </TouchableOpacity>
+        </View>
+      </Animated.View>
+    </TouchableOpacity>
   );
 };
 
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: COLORS.videoBg,
+    backgroundColor: COLORS.black,
   },
-  remoteVideoContainer: {
+  videoContainer: {
     flex: 1,
+    position: 'relative',
   },
   remoteVideo: {
     flex: 1,
+    width: '100%',
+    height: '100%',
   },
-  remoteVideoPlaceholder: {
-    flex: 1,
-    backgroundColor: COLORS.surface,
-    alignItems: 'center',
-    justifyContent: 'center',
+  localVideo: {
+    width: '100%',
+    height: '100%',
   },
-  callerInitial: {
-    fontSize: 80,
-    fontWeight: '700',
-    color: COLORS.primary,
-    marginBottom: SPACING.md,
-  },
-  callerNameOverlay: {
-    fontSize: SIZES.xxl,
-    fontWeight: '600',
-    color: COLORS.text,
-  },
-  localVideoContainer: {
+  pipContainer: {
     position: 'absolute',
-    top: SPACING.xxl,
-    right: SPACING.base,
+    top: Platform.OS === 'ios' ? 60 : 40,
+    right: SPACING.md,
     width: 120,
     height: 160,
     borderRadius: RADIUS.lg,
     overflow: 'hidden',
     backgroundColor: COLORS.surface,
-    elevation: 5,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.25,
-    shadowRadius: 4,
-  },
-  localVideo: {
-    flex: 1,
+    borderWidth: 2,
+    borderColor: COLORS.border,
   },
   localVideoPlaceholder: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
+    backgroundColor: COLORS.surface,
   },
-  videoPlaceholderText: {
-    fontSize: SIZES.sm,
-    color: COLORS.textSecondary,
-  },
-  switchCameraButton: {
-    position: 'absolute',
-    bottom: SPACING.sm,
-    right: SPACING.sm,
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    backgroundColor: COLORS.overlay,
+  waitingContainer: {
+    flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
+    backgroundColor: COLORS.background,
   },
-  switchCameraIcon: {
-    fontSize: 16,
-  },
-  callInfoOverlay: {
-    position: 'absolute',
-    top: SPACING.xxl + 180,
-    left: 0,
-    right: 0,
+  avatarLarge: {
+    width: 120,
+    height: 120,
+    borderRadius: 60,
+    backgroundColor: COLORS.primary,
     alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: SPACING.lg,
   },
-  recipientName: {
-    fontSize: SIZES.xxl,
+  avatarTextLarge: {
+    fontSize: 48,
     fontWeight: '700',
-    color: COLORS.text,
-    textShadowColor: 'rgba(0, 0, 0, 0.75)',
-    textShadowOffset: { width: -1, height: 1 },
-    textShadowRadius: 10,
+    color: COLORS.white,
   },
-  callStatusText: {
+  waitingText: {
+    fontSize: SIZES.xl,
+    fontWeight: '600',
+    color: COLORS.text,
+    marginBottom: SPACING.xs,
+  },
+  waitingSubtext: {
     fontSize: SIZES.md,
     color: COLORS.textSecondary,
-    marginTop: SPACING.xs,
-    textShadowColor: 'rgba(0, 0, 0, 0.75)',
-    textShadowOffset: { width: -1, height: 1 },
-    textShadowRadius: 10,
   },
-  controlsContainer: {
+  overlay: {
     position: 'absolute',
-    bottom: SPACING.xxl,
+    bottom: 0,
     left: 0,
     right: 0,
+    paddingTop: Platform.OS === 'ios' ? 60 : 40,
+    paddingBottom: Platform.OS === 'ios' ? 40 : 20,
+    backgroundColor: 'rgba(0, 0, 0, 0.5)',
+  },
+  callInfoContainer: {
+    alignItems: 'center',
+    marginBottom: SPACING.xl,
+  },
+  callerName: {
+    fontSize: SIZES.xxl,
+    fontWeight: '700',
+    color: COLORS.white,
+    marginBottom: SPACING.xs,
+  },
+  callStatusRow: {
     flexDirection: 'row',
+    alignItems: 'center',
+  },
+  statusDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    marginRight: SPACING.sm,
+  },
+  callStatus: {
+    fontSize: SIZES.md,
+    color: COLORS.white,
+    fontWeight: '500',
+  },
+  controlsContainer: {
+    flexDirection: 'row',
+    alignItems: 'center',
     justifyContent: 'center',
-    gap: SPACING.lg,
-    paddingHorizontal: SPACING.xl,
+    gap: SPACING.md,
+    paddingHorizontal: SPACING.lg,
   },
   controlButton: {
-    alignItems: 'center',
+    width: 56,
+    height: 56,
+    borderRadius: 28,
     backgroundColor: COLORS.surface,
-    paddingVertical: SPACING.md,
-    paddingHorizontal: SPACING.base,
-    borderRadius: RADIUS.lg,
-    minWidth: 80,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   controlButtonActive: {
     backgroundColor: COLORS.primary,
   },
   endCallButton: {
+    width: 64,
+    height: 64,
+    borderRadius: 32,
     backgroundColor: COLORS.error,
-  },
-  controlIcon: {
-    fontSize: 24,
-    marginBottom: SPACING.xs,
-  },
-  controlLabel: {
-    fontSize: SIZES.xs,
-    color: COLORS.text,
-    fontWeight: '500',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginLeft: SPACING.sm,
   },
 });
 

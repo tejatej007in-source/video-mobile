@@ -1,17 +1,17 @@
 import React from 'react';
 import { StatusBar } from 'react-native';
-import { SafeAreaProvider } from 'react-native-safe-area-context';
-import Toast from 'react-native-toast-message';
-import AppNavigator from './navigation/AppNavigator';
+import { NavigationContainer } from '@react-navigation/native';
+import { AppNavigator } from './src/navigation';
+import { AuthProvider } from './src/store';
+import { COLORS } from './src/constants';
 
-const App = () => {
+export default function App() {
   return (
-    <SafeAreaProvider>
-      <StatusBar barStyle="light-content" backgroundColor="#667eea" />
-      <AppNavigator />
-      <Toast />
-    </SafeAreaProvider>
+    <AuthProvider>
+      <NavigationContainer>
+        <StatusBar barStyle="light-content" backgroundColor={COLORS.background} />
+        <AppNavigator />
+      </NavigationContainer>
+    </AuthProvider>
   );
-};
-
-export default App;
+}
